@@ -1,10 +1,12 @@
+import warnings
+from typing import Literal
+
 import matplotlib.pyplot as plt
 import numpy as np
-from scipy.ndimage import uniform_filter
 from scipy.stats import kurtosis
 from scipy.stats import skew
 from skimage.feature import hog
-from skimage.feature import local_binary_pattern
+from skimage.feature import local_binary_pattern as lbp
 
 stevilo_moznih_oznak = 10
 
@@ -250,57 +252,59 @@ def my_hog(grayscale_image: np.ndarray,
     if image_width % cell_size != 0:
         raise ValueError(f"Image width ({image_width}) must be a multiple of cell size ({cell_size})")
 
-    # --- gradients (same as library) ---
-    gradiants_x = np.zeros((image_height, image_width))
-    gradiants_y = np.zeros((image_height, image_width))
+    # Gradient [-1, 0, 1]
+    gradient_x = np.zeros((image_height, image_width))
+    gradient_y = np.zeros((image_height, image_width))
+    gradient_x[1:-1, :] = grayscale_image[2:, :] - grayscale_image[:-2, :]
+    gradient_y[:, 1:-1] = grayscale_image[:, 2:] - grayscale_image[:, :-2]
 
-    gradiants_x[:, :-1] = np.diff(grayscale_image, axis=1)
-    gradiants_y[:-1, :] = np.diff(grayscale_image, axis=0)
+    amplitudes = np.sqrt(gradient_y**2 + gradient_x**2)
+    angles = np.arctan2(gradient_x, gradient_y) % np.pi
 
-    # --- magnitude and orientation (match library exactly) ---
-    amplitudes = np.sqrt(gradiants_x ** 2 + gradiants_y ** 2)
-    angles = np.arctan2(gradiants_y, gradiants_x + 1e-15) * (180 / np.pi) + 90
-
-    # --- cells ---
-    cell_count_h = image_height // cell_size
-    cell_count_w = image_width // cell_size
+    cell_count_h = int(image_height // cell_size)
+    cell_count_w = int(image_width // cell_size)
+    bin_width = np.pi / bin_count
 
     histograms = np.zeros((cell_count_h, cell_count_w, bin_count))
 
-    # --- histogram computation (match library logic) ---
-    for i in range(bin_count):
-        lower = 180 / bin_count * i
-        upper = 180 / bin_count * (i + 1)
+    for row in range(cell_count_h):
+        for col in range(cell_count_w):
+            row_start = row * cell_size
+            row_end = row_start + cell_size
+            col_start = col * cell_size
+            col_end = col_start + cell_size
 
-        tmp_angles = np.where(angles < upper, angles, 0)
-        tmp_angles = np.where(angles >= lower, tmp_angles, 0)
+            cell_amplitudes = amplitudes[row_start:row_end, col_start:col_end]
+            cell_angles = angles[row_start:row_end, col_start:col_end]
 
-        mask = tmp_angles > 0
-        temp_amp = np.where(mask, amplitudes, 0)
+            bin_indices = np.floor(cell_angles / bin_width).astype(int)
+            bin_indices[bin_indices == bin_count] = 0
 
-        filtered = uniform_filter(temp_amp, size=(cell_size, cell_size))
-        histograms[:, :, i] = filtered[cell_size // 2::cell_size, cell_size // 2::cell_size].T.copy()
+            for bin_index in range(bin_count):
+                histograms[row, col, bin_index] = cell_amplitudes[bin_indices == bin_index].sum()
 
-    # --- block normalization (cells_per_block = (1,1)) ---
-    normalised_blocks = np.zeros_like(histograms)
+    normalized_blocks = np.zeros((cell_count_h, cell_count_w, bin_count))
+    eps = 1e-5
 
-    for x in range(cell_count_h):
-        for y in range(cell_count_w):
-            block = histograms[x:x + 1, y:y + 1, :]
-            eps = 1e-5
-            normalised_blocks[x, y, :] = block / np.sqrt(block.sum() ** 2 + eps)
+    for row in range(cell_count_h):
+        for col in range(cell_count_w):
+            block = histograms[row:row + 1, col:col + 1, :]
+            normalized = block / np.sqrt(np.sum(block ** 2) + eps ** 2)
+            normalized = np.minimum(normalized, 0.2)
+            normalized = normalized / np.sqrt(np.sum(normalized ** 2) + eps ** 2)
+            normalized_blocks[row, col, :] = normalized
 
-    return normalised_blocks.ravel()
+    return normalized_blocks.ravel()
 
 
 random_index = np.random.choice(len(ucni_vzorci))
 
-fd_sk, hog_image_sk = hog(
+fd_sk = hog(
     ucni_vzorci[random_index],
     orientations=HOG_BIN_COUNT,
     pixels_per_cell=(HOG_CELL_SIZE, HOG_CELL_SIZE),
     cells_per_block=(1, 1),
-    visualize=True,
+    visualize=False,
 )
 
 fd_my = my_hog(
@@ -314,6 +318,181 @@ print("My shape:     ", fd_my.shape)
 
 mse = np.mean((fd_sk - fd_my) ** 2)
 correlation = np.corrcoef(fd_sk, fd_my)[0, 1]
+
+print(f"Mean Squared Error: {mse:.12f}")
+print(f"Correlation: {correlation:.12f}")
+
+# H-LBP
+
+
+type LBPMethod = Literal["default", "ror", "uniform", "nri_uniform", "var"]
+
+
+def _bit_rotate_right(value: int, bit_count: int) -> int:
+    """Rotate a bit pattern one step to the right."""
+    return ((value >> 1) | ((value & 1) << (bit_count - 1))) & ((1 << bit_count) - 1)
+
+
+def _bilinear_interpolate(image: np.ndarray, row: float, col: float) -> float:
+    """Sample `image` at floating-point coordinates using bilinear interpolation."""
+    image_height, image_width = image.shape
+
+    row_floor = int(np.floor(row))
+    col_floor = int(np.floor(col))
+    row_ceil = row_floor + 1
+    col_ceil = col_floor + 1
+
+    row_fraction = row - row_floor
+    col_fraction = col - col_floor
+
+    def get_pixel(pixel_row: int, pixel_col: int) -> float:
+        if 0 <= pixel_row < image_height and 0 <= pixel_col < image_width:
+            return float(image[pixel_row, pixel_col])
+        return 0.0
+
+    top = (1 - col_fraction) * get_pixel(row_floor, col_floor) + col_fraction * get_pixel(row_floor, col_ceil)
+    bottom = (1 - col_fraction) * get_pixel(row_ceil, col_floor) + col_fraction * get_pixel(row_ceil, col_ceil)
+    return (1 - row_fraction) * top + row_fraction * bottom
+
+
+def my_lbp(grayscale_image: np.ndarray,
+           point_count: int = 8,
+           radius: float = 1.0,
+           method: LBPMethod = "default") -> np.ndarray:
+    """
+    Compute a Local Binary Pattern image for a 2D grayscale image.
+
+    The implementation follows the same core steps as
+    `skimage.feature.local_binary_pattern`:
+    bilinear neighbor sampling on a circle, thresholding against the center
+    pixel, and method-specific pattern encoding.
+
+    Args:
+        grayscale_image: Input 2D grayscale image.
+        point_count: Number of circularly symmetric sampling points.
+        radius: Sampling radius in pixels.
+        method: Pattern encoding strategy.
+
+    Returns:
+        LBP-coded image with the same shape as the input.
+    """
+    if grayscale_image.ndim != 2:
+        raise ValueError("LBP expects a 2D grayscale image")
+    if point_count <= 0:
+        raise ValueError("point_count must be positive")
+    if radius <= 0:
+        raise ValueError("radius must be positive")
+
+    valid_methods = {"default", "ror", "uniform", "nri_uniform", "var"}
+    if method not in valid_methods:
+        raise ValueError(f"Unsupported LBP method: {method}")
+
+    if np.issubdtype(grayscale_image.dtype, np.floating):
+        warnings.warn(
+            "Applying local_binary_pattern to floating-point images may give unexpected results.",
+            stacklevel=2,
+        )
+
+    image = np.ascontiguousarray(grayscale_image, dtype=np.float64)
+    image_height, image_width = image.shape
+
+    weights = 2 ** np.arange(point_count, dtype=np.int32)
+    row_offsets = np.round(
+        -radius * np.sin(2 * np.pi * np.arange(point_count, dtype=np.float64) / point_count),
+        5,
+    )
+    col_offsets = np.round(
+        radius * np.cos(2 * np.pi * np.arange(point_count, dtype=np.float64) / point_count),
+        5,
+    )
+
+    texture = np.zeros(point_count, dtype=np.float64)
+    signed_texture = np.zeros(point_count, dtype=np.int8)
+    rotation_chain = np.zeros(point_count, dtype=np.int32)
+    output = np.zeros((image_height, image_width), dtype=np.float64)
+
+    for row in range(image_height):
+        for col in range(image_width):
+            for i in range(point_count):
+                texture[i] = _bilinear_interpolate(
+                    image,
+                    row + row_offsets[i],
+                    col + col_offsets[i],
+                )
+
+            signed_texture[:] = (texture - image[row, col] >= 0).astype(np.int8)
+            lbp_code = 0.0
+
+            if method == "var":
+                texture_sum = np.sum(texture)
+                texture_var = np.sum(texture * texture)
+                texture_var = (texture_var - (texture_sum * texture_sum) / point_count) / point_count
+                lbp_code = texture_var if texture_var != 0 else np.nan
+            elif method in {"uniform", "nri_uniform"}:
+                changes = 0
+                for i in range(point_count - 1):
+                    changes += signed_texture[i] != signed_texture[i + 1]
+
+                if method == "nri_uniform":
+                    if changes <= 2:
+                        one_count = 0
+                        first_one = -1
+                        first_zero = -1
+
+                        for i in range(point_count):
+                            if signed_texture[i]:
+                                one_count += 1
+                                if first_one == -1:
+                                    first_one = i
+                            elif first_zero == -1:
+                                first_zero = i
+
+                        if one_count == 0:
+                            lbp_code = 0
+                        elif one_count == point_count:
+                            lbp_code = point_count * (point_count - 1) + 1
+                        else:
+                            if first_one == 0:
+                                rotation_index = one_count - first_zero
+                            else:
+                                rotation_index = point_count - first_one
+                            lbp_code = 1 + (one_count - 1) * point_count + rotation_index
+                    else:
+                        lbp_code = point_count * (point_count - 1) + 2
+                else:
+                    if changes <= 2:
+                        lbp_code = float(np.sum(signed_texture))
+                    else:
+                        lbp_code = point_count + 1
+            else:
+                lbp_code = float(np.sum(signed_texture * weights))
+
+                if method == "ror":
+                    rotation_chain[0] = int(lbp_code)
+                    for i in range(1, point_count):
+                        rotation_chain[i] = _bit_rotate_right(rotation_chain[i - 1], point_count)
+                    lbp_code = float(np.min(rotation_chain))
+
+            output[row, col] = lbp_code
+
+    return output
+
+
+random_index = np.random.choice(len(ucni_vzorci))
+
+lbp_output = lbp(ucni_vzorci[random_index], 1, 1, method="default")
+my_lbp_output = my_lbp(
+    ucni_vzorci[random_index],
+    point_count=1,
+    radius=1,
+    method="default",
+)
+
+print("LBP library shape:", lbp_output.shape)
+print("LBP my shape:     ", my_lbp_output.shape)
+
+mse = np.mean((lbp_output - my_lbp_output) ** 2)
+correlation = np.corrcoef(lbp_output.ravel(), my_lbp_output.ravel())[0, 1]
 
 print(f"Mean Squared Error: {mse:.12f}")
 print(f"Correlation: {correlation:.12f}")
